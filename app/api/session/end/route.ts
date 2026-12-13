@@ -28,14 +28,18 @@ export async function POST(request: NextRequest) {
     // Use provided duration (accurate from frontend) or fallback to wall-clock delta (if missing)
     const durationSeconds = duration !== undefined ? duration : Math.floor((now.getTime() - new Date(session.startTime).getTime()) / 1000);
 
-    const updatedSession = await prisma.focusSession.update({
-      where: { id: sessionId },
+    // Two devices can finish the same countdown: only the first one earns XP.
+    const { count } = await prisma.focusSession.updateMany({
+      where: { id: sessionId, status: { not: "COMPLETED" } },
       data: {
         endTime: now,
         status: "COMPLETED",
         duration: durationSeconds
       },
     });
+    if (count === 0) {
+      return NextResponse.json({ success: true, duration: session.duration }, { status: 200 });
+    }
     
     // Also update XP (Simple gamification hook)
     // 1 XP per minute

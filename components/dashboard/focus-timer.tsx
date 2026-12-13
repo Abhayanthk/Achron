@@ -46,7 +46,7 @@ export function FocusTimer() {
                             <DropdownMenuItem 
                                 key={preset.id}
                                 className="text-zinc-400 focus:text-white focus:bg-white/10 cursor-pointer text-xs"
-                                onClick={() => setSession(preset.duration, preset.type)}
+                                onClick={() => setSession(preset.duration, preset.type, preset.name, preset.id)}
                             >
                                 {preset.name} ({Math.floor(preset.duration / 60)}m)
                             </DropdownMenuItem>

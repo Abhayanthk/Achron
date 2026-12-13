@@ -10,6 +10,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import axios from "axios";
 import { useUser } from "@clerk/nextjs";
+import { type ActiveSession, reconcile } from "@/lib/timer/active-session";
 
 export type SessionType =
   | "DEEP WORK"
@@ -72,6 +73,8 @@ interface TimerContextType extends TimerState {
   playPreview: () => void;
   status: StatusType;
 }
+
+const LIVE_SYNC_INTERVAL_MS = 60_000;
 
 const TimerContext = createContext<TimerContextType | undefined>(undefined);
 
@@ -395,7 +398,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
 
     const attempt = async (remainingRetries: number): Promise<any> => {
       try {
-        return await endSessionMutation.mutateAsync({ id, passedDuration });
+        return await trackSessionWrite(endSessionMutation.mutateAsync({ id, passedDuration }));
       } catch (error) {
         const isNetworkError =
           axios.isAxiosError(error) &&
@@ -433,6 +436,76 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   //       }
   //   }
 
+  // --- LIVE SYNC WITH OTHER DEVICES ---
+
+  // Counts this tab's own session requests, so a reply that was already on its
+  // way when the user pressed a button is ignored.
+  const sessionWritesRef = useRef({ pending: 0, revision: 0 });
+  const trackSessionWrite = async <T,>(write: Promise<T>): Promise<T> => {
+    sessionWritesRef.current.pending += 1;
+    try {
+      return await write;
+    } finally {
+      sessionWritesRef.current.pending -= 1;
+      sessionWritesRef.current.revision += 1;
+    }
+  };
+
+  const { data: liveSession } = useQuery({
+    queryKey: ["active-session"],
+    queryFn: async () => {
+      const { revision } = sessionWritesRef.current;
+      const res = await axios.get<{ session: ActiveSession | null }>("/api/session/active");
+      return { session: res.data.session, revision, receivedAt: Date.now() };
+    },
+    enabled: !!user?.id,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    // Idle tabs do not poll, so the database can go to sleep.
+    refetchInterval: status === "IDLE" ? false : LIVE_SYNC_INTERVAL_MS,
+  });
+
+  const adoptSession = (session: ActiveSession, receivedAt: number) => {
+    const isRunning = session.status === "RUNNING";
+    setDuration(session.plannedSeconds);
+    setSessionType(session.type);
+    setSessionName(session.name);
+    setCurrentTimerId(session.timerId);
+    setActiveSessionId(session.id);
+    setAccumulatedTime(session.elapsedSeconds);
+    setStartTime(isRunning ? receivedAt : null);
+    setTimeLeft(session.plannedSeconds - session.elapsedSeconds);
+    setStatus(session.status);
+  };
+
+  useEffect(() => {
+    const writes = sessionWritesRef.current;
+    if (!liveSession || writes.pending > 0 || writes.revision !== liveSession.revision) return;
+
+    const runningSeconds = startTimeRef.current
+      ? (liveSession.receivedAt - startTimeRef.current) / 1000
+      : 0;
+    const decision = reconcile(
+      {
+        sessionId: activeSessionIdRef.current,
+        status: statusRef.current,
+        elapsedSeconds: accumulatedTimeRef.current + runningSeconds,
+        plannedSeconds: durationRef.current,
+      },
+      liveSession.session
+    );
+
+    if (decision === "adopt" && liveSession.session) {
+      adoptSession(liveSession.session, liveSession.receivedAt);
+    } else if (decision === "clear") {
+      setActiveSessionId(null);
+      setStartTime(null);
+      setAccumulatedTime(0);
+      setTimeLeft(durationRef.current);
+      setStatus("IDLE");
+    }
+  }, [liveSession]);
+
   // Update Session Helper (PATCH)
   const updateSession = async (
     id: string,
@@ -440,7 +513,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     statusStr: string
   ) => {
     try {
-      await axios.patch(`/api/session/${id}`, { duration, status: statusStr });
+      await trackSessionWrite(axios.patch(`/api/session/${id}`, { duration, status: statusStr }));
     } catch (err) {
       console.error("Failed to update session", err);
     }
@@ -546,9 +619,9 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
       setStatus("RUNNING");
 
       try {
-        const res = await axios.post("/api/session/start", {
-          timerId: currentTimerId,
-        });
+        const res = await trackSessionWrite(
+          axios.post("/api/session/start", { timerId: currentTimerId })
+        );
         setActiveSessionId(res.data.sessionId);
       } catch (err: any) {
         console.error("Failed to start session", err);

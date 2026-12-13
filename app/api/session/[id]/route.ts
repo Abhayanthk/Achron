@@ -1,6 +1,7 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { startTimeForResume } from "@/lib/timer/active-session";
 
 export async function DELETE(
     request: NextRequest,
@@ -72,10 +73,17 @@ export async function PATCH(
       return new NextResponse("Session not found", { status: 404 });
     }
 
+    // Already finished on another device: a late pause or resume must not reopen it.
+    if (session.status === "COMPLETED") {
+      return NextResponse.json(session);
+    }
+
+    const focusedSeconds = duration !== undefined ? Math.floor(duration) : session.duration;
     const updatedSession = await prisma.focusSession.update({
         where: { id },
         data: {
-            duration: duration !== undefined ? duration : session.duration,
+            duration: focusedSeconds,
+            startTime: status === "ACTIVE" ? startTimeForResume(focusedSeconds, new Date()) : session.startTime,
             status: status !== undefined ? status : session.status,
             endTime: status === 'COMPLETED' ? new Date() : session.endTime // Set endTime on completion
         }
